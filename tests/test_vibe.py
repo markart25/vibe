@@ -423,7 +423,8 @@ class TestClaude(Isolated):
         dead.wait()
         vibe.record_hook_event("Stop", {}, dead.pid)
         self.assertNotIn(dead.pid, vibe.read_claude_activity())
-        self.assertEqual(os.listdir(vibe.activity_dir()), [])   # cleaned up
+        self.assertEqual([n for n in os.listdir(vibe.activity_dir()) if n.endswith(".json")],
+                         [])                                      # cleaned up
 
     def test_claude_sessions_table(self):
         me, parent = os.getpid(), os.getppid()
@@ -435,6 +436,56 @@ class TestClaude(Isolated):
         self.assertEqual((by_pid[me]["state"], by_pid[me]["cwd"]), ("working", "/proj"))
         self.assertEqual(by_pid[parent]["state"], "unknown")
         self.assertIsNone(by_pid[parent]["since"])
+
+    def state(self, pid=None):
+        return vibe.read_claude_activity().get(pid or os.getpid())
+
+    def test_compaction_does_not_mean_waiting(self):
+        # the bug: auto-compaction mid-turn fires SessionStart(source=compact)
+        me = os.getpid()
+        vibe.record_hook_event("UserPromptSubmit", {}, me, at=100)
+        vibe.record_hook_event("SessionStart", {"source": "compact"}, me, at=200)
+        self.assertTrue(self.state()["working"])
+        vibe.record_hook_event("Stop", {}, me, at=300)
+        vibe.record_hook_event("SessionStart", {"source": "compact"}, me, at=400)  # /compact
+        self.assertFalse(self.state()["working"])
+        for source in ("startup", "resume", "clear", "fork"):
+            vibe.record_hook_event("UserPromptSubmit", {}, me, at=500)
+            vibe.record_hook_event("SessionStart", {"source": source}, me, at=600)
+            self.assertFalse(self.state()["working"], source)
+            vibe.record_hook_event("SessionEnd", {}, me)
+
+    def test_interrupt_means_waiting(self):
+        me = os.getpid()
+        vibe.record_hook_event("UserPromptSubmit", {}, me, at=1)
+        vibe.record_hook_event("Interrupt", {}, me, at=2)
+        self.assertFalse(self.state()["working"])
+
+    def test_tool_events_mean_working(self):
+        # a turn Claude started without a prompt event still shows up
+        me = os.getpid()
+        vibe.record_hook_event("Stop", {}, me, at=1)
+        vibe.record_hook_event("PreToolUse", {}, me, at=2)
+        self.assertTrue(self.state()["working"])
+
+    def test_late_async_hook_does_not_overwrite_newer_state(self):
+        me = os.getpid()
+        vibe.record_hook_event("Stop", {}, me, at=200)
+        vibe.record_hook_event("PostToolUse", {}, me, at=150)  # started earlier, landed later
+        self.assertFalse(self.state()["working"])
+        self.assertEqual(self.state()["event"], "Stop")
+
+    def test_concurrent_hooks(self):
+        # many hook processes at once: the file is always valid, newest wins
+        me = os.getpid()
+        procs = [subprocess.Popen([sys.executable, "-c",
+                                   "import sys, vibe; vibe.record_hook_event("
+                                   f"'PreToolUse' if {i} % 2 else 'Stop', {{}}, {me}, at={i})"],
+                                  cwd=os.path.dirname(VIBE)) for i in range(20)]
+        for p in procs:
+            p.wait()
+        st = self.state()
+        self.assertEqual((st["at"], st["event"]), (19, "PreToolUse"))
 
     def test_unknown_events_ignored(self):
         vibe.record_hook_event("Notification", {}, os.getpid())
@@ -479,22 +530,35 @@ class TestClaudeSettings(Isolated):
 
     def test_install_keeps_everything_else(self):
         other = {"hooks": [{"type": "command", "command": "my-thing"}]}
-        self.write({"theme": "dark", "hooks": {"Stop": [other], "PreToolUse": [other]}})
+        self.write({"theme": "dark", "hooks": {"Stop": [other], "Notification": [other]}})
         with self.quiet():
             self.assertEqual(vibe.cmd_hooks(["install"]), 0)
             self.assertEqual(vibe.cmd_hooks(["install"]), 0)     # twice: no duplicates
         data = self.settings()
         self.assertEqual(data["theme"], "dark")
-        self.assertEqual(data["hooks"]["PreToolUse"], [other])
+        self.assertEqual(data["hooks"]["Notification"], [other])
         self.assertEqual(len(data["hooks"]["Stop"]), 2)
         self.assertEqual(data["hooks"]["Stop"][0], other)
         self.assertEqual(vibe.hooks_installed(data), list(vibe.HOOK_EVENTS))
+        for ev in vibe.HOOK_EVENTS:
+            mine = [h for g in data["hooks"][ev] for h in g["hooks"] if "vibe" in h["command"]]
+            self.assertEqual(mine[0].get("async", False), ev in vibe.ASYNC_HOOK_EVENTS, ev)
         self.assertTrue(os.path.exists(vibe.claude_settings_path() + ".vibe-backup"))
 
         with self.quiet():
             self.assertEqual(vibe.cmd_hooks(["uninstall"]), 0)
         data = self.settings()
-        self.assertEqual(data["hooks"], {"Stop": [other], "PreToolUse": [other]})
+        self.assertEqual(data["hooks"], {"Stop": [other], "Notification": [other]})
+
+    def test_old_install_counts_as_partial_and_upgrades(self):
+        old = {ev: [{"hooks": [{"type": "command", "command": f"{VIBE} hook"}]}]
+               for ev in ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd")}
+        self.write({"hooks": old})
+        self.assertEqual(vibe.integration_status()[0], False)   # TUI asks to press H
+        vibe.set_hooks(True)
+        data = self.settings()
+        self.assertEqual(vibe.integration_status()[0], True)
+        self.assertEqual(len(data["hooks"]["Stop"]), 1)          # replaced, not doubled
 
     def test_uninstall_drops_empty_hooks(self):
         with self.quiet():

@@ -17,8 +17,14 @@ behind keeping your machine awake.
 
 from __future__ import annotations
 
+import time as _time
+
+STARTED_AT = _time.time()   # as early as possible: orders hook events (see record_hook_event)
+
 import argparse
+import contextlib
 import curses
+import fcntl
 import json
 import locale
 import math
@@ -679,9 +685,14 @@ def end_action_command(action: str, mac: bool = IS_MAC) -> list[str] | None:
 # Claude Code hooks (`vibe hooks install`) report, per Claude process, whether
 # it's working on a prompt or waiting for you. One small JSON file per process.
 
-HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd")
+# UserPromptSubmit also fires on turns Claude starts by itself. The tool events
+# are a backstop that catches any turn we'd otherwise miss; they run async, so
+# Claude never waits on them.
+HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop",
+               "StopFailure", "Interrupt", "SessionEnd")
+ASYNC_HOOK_EVENTS = ("PreToolUse", "PostToolUse")
 WORKING_EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse")
-IDLE_EVENTS = ("SessionStart", "Stop", "StopFailure")
+IDLE_EVENTS = ("SessionStart", "Stop", "StopFailure", "Interrupt")
 
 
 def activity_dir() -> str:
@@ -716,28 +727,49 @@ def read_claude_activity() -> dict[int, dict]:
     return out
 
 
-def record_hook_event(event: str, data: dict, claude_pid: int) -> None:
-    path = os.path.join(activity_dir(), f"{claude_pid}.json")
-    if event == "SessionEnd":
+@contextlib.contextmanager
+def _activity_lock():
+    os.makedirs(activity_dir(), mode=0o700, exist_ok=True)
+    with open(os.path.join(activity_dir(), ".lock"), "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
         try:
-            os.unlink(path)
-        except OSError:
-            pass
-        return
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def record_hook_event(event: str, data: dict, claude_pid: int, at: float | None = None) -> None:
+    """Note what a Claude process is doing. `at` is when the hook started:
+    async hooks can finish out of order, so an older event never overwrites
+    a newer one."""
+    if event == "SessionStart" and data.get("source") == "compact":
+        return      # a compaction, often mid-turn: Claude's state hasn't changed
     if event in WORKING_EVENTS:
         working = True
     elif event in IDLE_EVENTS:
         working = False
-    else:
+    elif event != "SessionEnd":
         return
-    st = {"pid": claude_pid, "ident": proc_ident(claude_pid), "working": working,
-          "event": event, "at": time.time(), "session": data.get("session_id"),
-          "cwd": data.get("cwd")}
-    os.makedirs(activity_dir(), mode=0o700, exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(st, f)
-    os.replace(tmp, path)
+    at = STARTED_AT if at is None else at
+    path = os.path.join(activity_dir(), f"{claude_pid}.json")
+    with _activity_lock():
+        if event == "SessionEnd":
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+            return
+        try:
+            with open(path, encoding="utf-8") as f:
+                if float(json.load(f).get("at", 0)) > at:
+                    return
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        st = {"pid": claude_pid, "ident": proc_ident(claude_pid), "working": working,
+              "event": event, "at": at, "session": data.get("session_id"),
+              "cwd": data.get("cwd")}
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f)
+        os.replace(tmp, path)
 
 
 class Watcher:
@@ -1723,8 +1755,10 @@ def set_hooks(install: bool) -> str:
     for ev in HOOK_EVENTS:
         groups = strip_vibe_hooks(hooks.get(ev, []))
         if install:
-            groups.append({"hooks": [{"type": "command", "command": f"{vibe_command()} hook",
-                                      "timeout": 10}]})
+            hook = {"type": "command", "command": f"{vibe_command()} hook", "timeout": 10}
+            if ev in ASYNC_HOOK_EVENTS:
+                hook["async"] = True
+            groups.append({"hooks": [hook]})
         if groups:
             hooks[ev] = groups
         else:
