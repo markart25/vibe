@@ -77,6 +77,7 @@ vibe log             past sessions: when, how long, how each one ended
 | r                | reset (stop, back to ∞)                   |
 | a                | all running Claude Code sessions          |
 | g                | history of past sessions                  |
+| n                | phone message per Claude: on / off        |
 | H / L            | install the Claude hooks / status line    |
 | ?                | all keys                                  |
 | q / esc          | quit (asks twice while running)           |
@@ -152,6 +153,12 @@ when the battery guard stops it, and if the sleep lock is lost. Anyone who
 knows a topic name on ntfy.sh can read it, so pick a long random one (or use
 your own ntfy server). Any URL that accepts a plain-text POST works.
 `vibe test-push` checks the setup.
+
+With the Claude hooks installed, your phone also gets a message for each Claude
+the moment it finishes ("Claude in ~/coding/site is done — waiting for you") or
+stops at a permission prompt or question ("… needs your permission"). This works
+in any mode, as long as vibe is open. At the computer anyway? Turn it off with
+the **phone** button (`n`), and SAVE to keep it off (`claude_push = no`).
 
 ## History
 

@@ -381,6 +381,11 @@ notify = {notify}
 # as https://ntfy.sh/some-long-secret-name (any URL that takes a plain-text
 # POST works). Empty = off. Try it with `vibe test-push`.
 push = {push}
+
+# With push set: also send a message to your phone each time a Claude finishes
+# or stops at a permission prompt or question (needs `vibe hooks install`).
+# Turn it off with the "phone" button (n) while you're at the computer.
+claude_push = {claude_push}
 """
 
 
@@ -397,6 +402,7 @@ class Config:
         self.beep = True
         self.notify = True
         self.push = ""
+        self.claude_push = True
 
     def render(self) -> str:
         if self.start == "claude":
@@ -411,7 +417,7 @@ class Config:
             claude_grace=compact(self.claude_grace), claude_idle=compact(self.claude_idle),
             screen=yn[self.screen], push=self.push,
             battery=self.battery, on_end=self.on_end, delay=END_ACTION_DELAY,
-            beep=yn[self.beep], notify=yn[self.notify])
+            beep=yn[self.beep], notify=yn[self.notify], claude_push=yn[self.claude_push])
 
 
 def config_path() -> str:
@@ -442,6 +448,8 @@ def apply_setting(cfg: Config, key: str, val: str) -> None:
         cfg.beep = parse_bool(val)
     elif key == "notify":
         cfg.notify = parse_bool(val)
+    elif key == "claude_push":
+        cfg.claude_push = parse_bool(val)
     else:
         raise argparse.ArgumentTypeError("unknown setting")
 
@@ -1200,6 +1208,10 @@ class Session:
         self.children: list[subprocess.Popen] = []
         self.push_threads: list[threading.Thread] = []
         self.push_errors: list[str] = []
+        # per-Claude phone messages: {pid: hook time} seen on the last look
+        self.claude_seen: dict[int, float | None] | None = None
+        self.claude_push_since = time.time()
+        self.next_claude_poll = 0.0
 
     # ---- small helpers --------------------------------------------------- #
 
@@ -1213,7 +1225,11 @@ class Session:
             child = notify(APP_NAME, body, mac=self.inh.mac)
             if child is not None:
                 self.children.append(child)
-        if push_too and self.cfg.push:
+        if push_too:
+            self.send_push(body)
+
+    def send_push(self, body: str) -> None:
+        if self.cfg.push:
             t = threading.Thread(target=self._push, args=(body,), daemon=True)
             t.start()
             self.push_threads.append(t)
@@ -1499,6 +1515,46 @@ class Session:
         else:
             self.say("The screen can turn off — the machine still stays awake", "accent")
 
+    def toggle_claude_push(self) -> None:
+        if not self.cfg.push:
+            self.say("Set push = <your ntfy topic URL> in the config first "
+                     "(`vibe config`, then `vibe test-push`)", "warn", secs=10)
+            return
+        self.cfg.claude_push = not self.cfg.claude_push
+        if self.cfg.claude_push:
+            self.claude_seen = None
+            self.claude_push_since = time.time()
+            self.say("Your phone gets a message when a Claude finishes or needs your OK", "good")
+        else:
+            self.say("No phone message for each Claude — you're at the computer", "accent")
+
+    def poll_claude_push(self) -> None:
+        """Phone message when a Claude finishes a turn or stops at a
+        permission prompt or question."""
+        if not (self.cfg.claude_push and self.cfg.push):
+            self.claude_seen = None
+            return
+        t = now()
+        if t < self.next_claude_poll:
+            return
+        self.next_claude_poll = t + CLAUDE_PUSH_POLL
+        sessions = claude_sessions()
+        before = self.claude_seen
+        self.claude_seen = {c["pid"]: c["since"] for c in sessions}
+        if before is None:                          # first look: only remember
+            return
+        for c in sessions:
+            at = c["since"]
+            if (c["state"] != "waiting" or c.get("event") not in CLAUDE_PUSH_EVENTS
+                    or at is None or at < self.claude_push_since
+                    or before.get(c["pid"]) == at):
+                continue
+            if c["event"] == "Notification" and not c.get("reason"):
+                continue                            # "still idle" reminders etc.
+            text = claude_push_text(c)
+            self.send_push(text)
+            self.say(f"Sent to your phone: {text}", "accent", secs=15)
+
     def cycle_battery(self) -> None:
         cur = self.cfg.battery
         bigger = [s for s in BATTERY_STEPS if s > cur]
@@ -1598,6 +1654,7 @@ class Session:
                 self._lost(err)
 
         self.poll_battery()
+        self.poll_claude_push()
         if self.running and self.battery_low():
             pct = self.battery[0]
             self.stop(f"battery at {pct}%", "battery")
@@ -1943,13 +2000,29 @@ def claude_sessions() -> list[dict]:
             state, since = ("working" if st.get("working") else "waiting"), st.get("at")
         cwd = (st or {}).get("cwd") or process_cwd(pid)
         reason = st.get("reason") if st and state == "waiting" else None
-        out.append({"pid": pid, "state": state, "since": since, "cwd": cwd, "reason": reason})
+        out.append({"pid": pid, "state": state, "since": since, "cwd": cwd, "reason": reason,
+                    "event": (st or {}).get("event")})
     return sorted(out, key=lambda d: d["pid"])
 
 
 CLAUDE_STATE_TEXT = {"working": "● working", "waiting": "○ waiting for you",
                      "unknown": "? no hook data"}
 CLAUDE_REASON_TEXT = {"permission": "○ needs your OK", "question": "○ has a question"}
+
+
+CLAUDE_PUSH_POLL = 2.0          # seconds between looks for a Claude that stopped
+CLAUDE_PUSH_EVENTS = ("Stop", "StopFailure", "Notification")
+
+
+def claude_push_text(c: dict) -> str:
+    who = f"Claude in {tilde(c.get('cwd') or '') or '?'}"
+    if c.get("reason") == "permission":
+        return f"{who} needs your permission"
+    if c.get("reason") == "question":
+        return f"{who} has a question for you"
+    if c.get("event") == "StopFailure":
+        return f"{who} stopped with an error"
+    return f"{who} is done — waiting for you"
 
 
 def claude_state_text(c: dict) -> str:
@@ -2145,6 +2218,7 @@ HELP = [
     ("d", "keep the screen on too"),
     ("b", "battery limit"),
     ("e", "what happens when a session ends"),
+    ("n", "phone message when a Claude finishes / needs your OK"),
     ("w", "save these settings as defaults"),
     ("a", "all running Claude Code sessions"),
     ("g", "history: past sessions and how they ended"),
@@ -2289,8 +2363,14 @@ class App:
             [("toggle", "■ STOP" if self.s.running else "▶ START"),
              ("reset", "↺ RESET"), ("quit", "✕ QUIT")],
             [("screen", f"screen {'on' if self.cfg.screen else 'off'}"), ("battery", bat),
-             ("end", f"at end: {self.cfg.on_end}"), ("save", "✓ SAVE")],
+             ("end", f"at end: {self.cfg.on_end}"), ("phone", self.phone_label()),
+             ("save", "✓ SAVE")],
         ]
+
+    def phone_label(self) -> str:
+        if not self.cfg.push:
+            return "phone: not set"
+        return f"phone: {'on' if self.cfg.claude_push else 'off'}"
 
     def activate(self, action: str) -> bool:
         """Run a button action. Returns True when the app should quit."""
@@ -2320,6 +2400,8 @@ class App:
             s.cycle_battery()
         elif action == "end":
             s.cycle_end_action()
+        elif action == "phone":
+            s.toggle_claude_push()
         elif action == "save":
             self.save()
         elif action == "quit":
@@ -2482,7 +2564,7 @@ class App:
             return self.handle_mouse()
         keys = {ord("s"): "toggle", ord("i"): "inf", ord("c"): "claude", ord("p"): "proc",
                 ord("t"): "set", ord("d"): "screen", ord("b"): "battery", ord("e"): "end",
-                ord("w"): "save", ord("r"): "reset"}
+                ord("w"): "save", ord("r"): "reset", ord("n"): "phone"}
         if 0 <= ch < 256 and chr(ch).isalpha() and ord(chr(ch).lower()) in keys:
             return self.activate(keys[ord(chr(ch).lower())])
         if ch in (curses.KEY_LEFT, ord("h")):
@@ -2660,6 +2742,8 @@ class App:
             return c["good"] if self.cfg.battery else c["dim"]
         if action == "end":
             return c["warn"] if self.cfg.on_end != "nothing" else c["text"]
+        if action == "phone":
+            return c["good"] if self.cfg.push and self.cfg.claude_push else c["dim"]
         return c["text"]
 
     # ---- layout ---------------------------------------------------------- #

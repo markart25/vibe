@@ -644,6 +644,77 @@ class TestClaude(Isolated):
             w.count()
             self.assertEqual(w.back, "Claude in ~/coding/site is working again")
 
+    def push_session(self, **cfg_kw):
+        cfg = vibe.Config()
+        cfg.push = "https://ntfy.example/topic"
+        for k, v in cfg_kw.items():
+            setattr(cfg, k, v)
+        s = self.session(cfg)
+        sent = []
+        s.send_push = sent.append
+        s.claude_push_since = 0
+        return s, sent
+
+    def look(self, s):
+        s.next_claude_poll = 0
+        s.poll_claude_push()
+
+    def test_phone_message_when_a_claude_stops_or_asks(self):
+        me, parent = os.getpid(), os.getppid()
+        home = os.path.expanduser("~")
+        s, sent = self.push_session()
+        with self.fake_claudes([me, parent]):
+            vibe.record_hook_event("Stop", {"cwd": f"{home}/old"}, me, at=10)
+            self.look(s)                                    # first look: nothing sent
+            self.assertEqual(sent, [])
+            vibe.record_hook_event("UserPromptSubmit", {"cwd": f"{home}/site"}, me, at=20)
+            vibe.record_hook_event("PreToolUse", {"cwd": f"{home}/api"}, parent, at=21)
+            self.look(s)
+            self.assertEqual(sent, [])                      # both working
+            vibe.record_hook_event("Notification", {"notification_type": "permission_prompt",
+                                                    "cwd": f"{home}/api"}, parent, at=22)
+            self.look(s)
+            self.look(s)                                    # same state: sent once
+            self.assertEqual(sent, ["Claude in ~/api needs your permission"])
+            vibe.record_hook_event("Stop", {"cwd": f"{home}/site"}, me, at=30)
+            vibe.record_hook_event("PostToolUse", {"cwd": f"{home}/api"}, parent, at=31)
+            vibe.record_hook_event("Stop", {"cwd": f"{home}/api"}, parent, at=32)
+            self.look(s)
+            self.assertEqual(sorted(sent[1:]), ["Claude in ~/api is done — waiting for you",
+                                                "Claude in ~/site is done — waiting for you"])
+            # you're at the computer: Esc, new sessions and reminders send nothing
+            vibe.record_hook_event("UserPromptSubmit", {}, me, at=40)
+            vibe.record_hook_event("Interrupt", {}, me, at=41)
+            vibe.record_hook_event("Notification", {"notification_type": "idle_prompt"},
+                                   parent, at=42)
+            self.look(s)
+            self.assertEqual(len(sent), 3)
+
+    def test_phone_messages_off(self):
+        me = os.getpid()
+        with self.fake_claudes([me]):
+            for kw in ({"claude_push": False}, {"push": ""}):
+                s, sent = self.push_session(**kw)
+                self.look(s)
+                vibe.record_hook_event("Stop", {}, me)
+                self.look(s)
+                self.assertEqual(sent, [], kw)
+
+    def test_phone_button(self):
+        s, sent = self.push_session()
+        s.toggle_claude_push()
+        self.assertFalse(s.cfg.claude_push)
+        s.toggle_claude_push()
+        self.assertTrue(s.cfg.claude_push)
+        self.assertIsNone(s.claude_seen)        # starts fresh: no message for old stops
+        s.cfg.push = ""
+        s.toggle_claude_push()
+        self.assertTrue(s.cfg.claude_push)
+        self.assertIn("push =", self.log[-1])
+        cfg = vibe.Config()
+        cfg.claude_push = False
+        self.assertIn("claude_push = no", cfg.render())
+
     def test_unknown_events_ignored(self):
         vibe.record_hook_event("Notification", {}, os.getpid())
         self.assertEqual(vibe.read_claude_activity(), {})
