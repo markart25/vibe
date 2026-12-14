@@ -2,13 +2,16 @@
 """
 vibe - keep your machine awake while Claude Code cooks.
 
-A curses TUI around `systemd-inhibit --what=sleep:idle:handle-lid-switch`.
-Run it with a timer or on infinite; sleep, idle-suspend and lid-close
-suspend are blocked only while a session is running.
+A curses TUI that blocks sleep while a session runs, with a timer or on
+infinite. The OS is detected automatically:
 
-The inhibitor child reads from a pipe held open by this process, so even if
-vibe is killed with SIGKILL the pipe closes, the child exits and the lock is
-released. Nothing can be left behind keeping your laptop awake.
+  Linux  systemd-inhibit --what=sleep:idle:handle-lid-switch
+         The inhibitor's child reads from a pipe held open by this process.
+  macOS  caffeinate -i -s -w <vibe's pid>
+         caffeinate watches vibe's pid and exits with it.
+
+Either way the lock dies with vibe, even on SIGKILL, so nothing can be left
+behind keeping your machine awake.
 """
 
 from __future__ import annotations
@@ -83,12 +86,48 @@ HINTS = [("←→↑↓", "move"), ("enter", "press"), ("s", "start/stop"), ("i"
 # helpers
 # --------------------------------------------------------------------------- #
 
+IS_MAC = sys.platform == "darwin"
+
+# A monotonic clock that keeps counting while the machine is asleep, so a timer
+# still ends on time if the machine suspends anyway (e.g. a Mac lid closed on
+# battery). Linux: CLOCK_BOOTTIME. macOS: CLOCK_MONOTONIC (counts sleep there).
+if hasattr(time, "CLOCK_BOOTTIME"):
+    _CLOCK = time.CLOCK_BOOTTIME
+elif IS_MAC and hasattr(time, "CLOCK_MONOTONIC"):
+    _CLOCK = time.CLOCK_MONOTONIC
+else:
+    _CLOCK = None
+
+
 def now() -> float:
-    """Monotonic clock that keeps counting across suspend (CLOCK_BOOTTIME)."""
+    if _CLOCK is not None:
+        try:
+            return time.clock_gettime(_CLOCK)
+        except OSError:
+            pass
+    return time.monotonic()
+
+
+def notify(title: str, body: str, mac: bool = IS_MAC) -> subprocess.Popen | None:
+    """Fire-and-forget desktop notification. Returns the child to reap."""
+    if mac:
+        exe = shutil.which("osascript")
+        cmd = [exe, "-e", f"display notification {applescript_str(body)} "
+                          f"with title {applescript_str(title)}"] if exe else None
+    else:
+        exe = shutil.which("notify-send")
+        cmd = [exe, "-a", APP_NAME, title, body] if exe else None
+    if not cmd:
+        return None
     try:
-        return time.clock_gettime(time.CLOCK_BOOTTIME)
-    except (AttributeError, OSError):
-        return time.monotonic()
+        return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return None
+
+
+def applescript_str(text: str) -> str:
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def hms(secs: float) -> str:
@@ -164,16 +203,44 @@ def parse_duration(text: str) -> float:
 # --------------------------------------------------------------------------- #
 
 class Inhibitor:
-    """Holds a systemd-inhibit lock for as long as its child is alive."""
+    """Blocks sleep for as long as its child process is alive.
 
-    def __init__(self) -> None:
+    Linux uses systemd-inhibit, macOS uses caffeinate. On anything else
+    `available` is False and the UI says so.
+    """
+
+    def __init__(self, platform: str | None = None) -> None:
+        self.platform = platform or sys.platform
+        self.mac = self.platform == "darwin"
+        self.linux = self.platform.startswith("linux")
         self.proc: subprocess.Popen | None = None
-        self.exe = shutil.which("systemd-inhibit")
         self.error = ""
+        if self.mac:
+            self.tool = "caffeinate"
+            # caffeinate can't stop lid-close sleep on battery; macOS forces it
+            self.blocks = "sleep · idle blocked · keep the lid open"
+        else:
+            self.tool = "systemd-inhibit"
+            self.blocks = "sleep · idle · lid-close blocked"
+        self.exe = shutil.which(self.tool) if (self.mac or self.linux) else None
+        if self.mac or self.linux:
+            self.missing = f"{self.tool} not found"
+        else:
+            self.missing = f"{self.platform} isn't supported (Linux or macOS only)"
 
     @property
     def available(self) -> bool:
         return self.exe is not None
+
+    def command(self) -> list[str]:
+        if self.mac:
+            # -i: no idle sleep, -s: no system sleep (on AC power),
+            # -w: exit as soon as vibe's process exits, however it dies.
+            return [self.exe, "-i", "-s", "-w", str(os.getpid())]
+        # `cat` blocks on our pipe. If we die in any way the pipe closes,
+        # cat exits, systemd-inhibit exits and the lock goes with it.
+        return [self.exe, f"--what={INHIBIT_WHAT}", f"--who={APP_NAME}",
+                f"--why={INHIBIT_WHY}", "--mode=block", "cat"]
 
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
@@ -183,14 +250,11 @@ class Inhibitor:
             return True
         self.error = ""
         if not self.exe:
-            self.error = "systemd-inhibit not found"
+            self.error = self.missing
             return False
         try:
-            # `cat` blocks on our pipe. If we die in any way the pipe closes,
-            # cat exits, systemd-inhibit exits and the lock goes with it.
             self.proc = subprocess.Popen(
-                [self.exe, f"--what={INHIBIT_WHAT}", f"--who={APP_NAME}",
-                 f"--why={INHIBIT_WHY}", "--mode=block", "cat"],
+                self.command(),
                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE, start_new_session=True,
             )
@@ -199,7 +263,7 @@ class Inhibitor:
             self.error = str(e)
             return False
         try:
-            self.proc.wait(timeout=0.3)   # fail fast if logind refuses
+            self.proc.wait(timeout=0.3)   # fail fast if it's refused
         except subprocess.TimeoutExpired:
             return True
         self.error = self._reap()
@@ -223,7 +287,7 @@ class Inhibitor:
             pass
         self._close(p)
         lines = [ln for ln in err.splitlines() if ln.strip()]
-        return lines[-1] if lines else f"systemd-inhibit exited with code {p.returncode}"
+        return lines[-1] if lines else f"{self.tool} exited with code {p.returncode}"
 
     def stop(self) -> None:
         p, self.proc = self.proc, None
@@ -231,9 +295,14 @@ class Inhibitor:
             return
         try:
             if p.stdin:
-                p.stdin.close()            # EOF -> cat exits -> lock released
+                p.stdin.close()            # Linux: EOF -> cat exits -> lock released
         except OSError:
             pass
+        if self.mac:                       # caffeinate ignores stdin: ask it to quit
+            try:
+                p.terminate()
+            except OSError:
+                pass
         try:
             p.wait(timeout=1.0)
         except subprocess.TimeoutExpired:
@@ -291,7 +360,7 @@ class App:
         self._init_colors()
 
         if not self.inh.available:
-            self.say("systemd-inhibit not found — vibe can't block sleep here",
+            self.say(f"{self.inh.missing} — vibe can't block sleep here",
                      self.c["bad"], sticky=True)
         elif autostart is not None:
             if autostart == INFINITE:
@@ -491,15 +560,9 @@ class App:
             curses.beep()
         except curses.error:
             pass
-        notify = shutil.which("notify-send")
-        if notify:
-            try:
-                self.children.append(subprocess.Popen(
-                    [notify, "-a", APP_NAME, "vibe", "Time's up — your machine can sleep again."],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL, start_new_session=True))
-            except OSError:
-                pass
+        child = notify("vibe", "Time's up — your machine can sleep again.", mac=self.inh.mac)
+        if child is not None:
+            self.children.append(child)
 
     def tick(self) -> None:
         t = now()
@@ -685,12 +748,12 @@ class App:
     def status_segments(self) -> list[tuple[str, int]]:
         if not self.inh.available:
             return [(" ! UNAVAILABLE ", self.c["bad"] | curses.A_REVERSE),
-                    ("  systemd-inhibit not found", self.c["dim"])]
+                    (f"  {self.inh.missing}", self.c["dim"])]
         if self.running:
             spin = SPINNER[self.phase % len(SPINNER)]
             return [(f"{spin} ", self.c["good"]),
                     (" ● AWAKE ", self.c["good"] | curses.A_REVERSE),
-                    ("  sleep · idle · lid-close blocked", self.c["dim"])]
+                    (f"  {self.inh.blocks}", self.c["dim"])]
         return [(" ○ OFF ", self.c["dim"] | curses.A_REVERSE),
                 ("  your PC can sleep normally", self.c["dim"])]
 
@@ -952,8 +1015,10 @@ class App:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog=APP_NAME,
-        description="Keep your machine awake (no sleep, idle-suspend or lid-close "
-                    "suspend) while Claude Code works. Opens a TUI.",
+        description="Keep your machine awake while Claude Code works. Opens a TUI. "
+                    "Uses systemd-inhibit on Linux (blocks sleep, idle and lid-close "
+                    "suspend) and caffeinate on macOS (blocks sleep and idle; closing "
+                    "the lid still sleeps on battery).",
         epilog="examples:\n"
                "  vibe          open the TUI (∞ preselected, press enter to start)\n"
                "  vibe 2h       start a 2 hour timer right away\n"
