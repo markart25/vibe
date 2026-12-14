@@ -81,7 +81,8 @@ class Isolated(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="vibe-test-")
         env = {"XDG_RUNTIME_DIR": os.path.join(self.tmp, "run"),
                "XDG_CONFIG_HOME": os.path.join(self.tmp, "config"),
-               "CLAUDE_CONFIG_DIR": os.path.join(self.tmp, "claude")}
+               "CLAUDE_CONFIG_DIR": os.path.join(self.tmp, "claude"),
+               "XDG_STATE_HOME": os.path.join(self.tmp, "state")}
         for d in env.values():
             os.makedirs(d)
         patches = [mock.patch.dict(os.environ, env),
@@ -372,6 +373,105 @@ class TestSession(Isolated):
 
 
 # --------------------------------------------------------------------------- #
+# history (vibe log)
+# --------------------------------------------------------------------------- #
+
+class TestHistory(Isolated):
+    def ended(self, s):
+        s.start()
+        s.started_at -= 125                     # pretend it ran for a while
+        return s
+
+    def test_timer_done(self):
+        s = self.session()
+        s.preset(60.0)
+        self.ended(s)
+        s.end_at = vibe.now() - 0.1
+        s.tick()
+        [e] = vibe.read_log()
+        self.assertEqual((e["ended"], e["how"], e["what"], e["mode"]),
+                         ("Time's up", "done", "timer 1m", "timer"))
+        self.assertAlmostEqual(e["awake"], 125, delta=2)
+        self.assertNotIn("then", e)
+
+    def test_each_way_of_stopping(self):
+        s = self.session()
+        self.ended(s).toggle()
+        self.ended(s).reset()
+        with mock.patch.object(vibe, "read_battery", lambda: (5, False)):
+            self.ended(s)                                         # plugged in: starts
+        with mock.patch.object(vibe, "read_battery", lambda: (5, True)):
+            s.next_battery = 0                                    # unplugged: guard trips
+            s.tick()
+        self.ended(s).stop("vibe closed", "quit")
+        log = vibe.read_log()
+        self.assertEqual([(e["ended"], e["how"]) for e in log],
+                         [("stopped by you", "stopped"), ("reset", "stopped"),
+                          ("battery at 5%", "battery"), ("vibe closed", "quit")])
+        self.assertEqual(log[0]["what"], "∞")
+
+    def test_end_action_outcome_is_logged(self):
+        cfg = vibe.Config()
+        cfg.on_end = "sleep"
+        s = self.session(cfg)
+        self.ended(s).finish("Time's up")
+        self.assertEqual(vibe.read_log(), [])      # held until we know
+        s.cancel_pending()
+        self.assertEqual(vibe.read_log()[-1]["then"], "sleep cancelled")
+        with mock.patch.object(vibe, "end_action_command", lambda a, mac=False: ["true"]):
+            self.ended(s).finish("Time's up")
+            s.pending = ("sleep", vibe.now() - 1)
+            s.tick()
+            s.action_proc.wait()
+            s.tick()
+        self.assertEqual(vibe.read_log()[-1]["then"], "slept")
+        self.ended(s).finish("Time's up")
+        s.flush_log()                               # vibe quit during the countdown
+        self.assertEqual(len(vibe.read_log()), 3)
+
+    def test_watch_label(self):
+        s = self.session()
+        s.preset(FakeWatcher(n=0))
+        self.ended(s)
+        s.tick()
+        self.assertEqual(vibe.read_log()[0]["what"], "fake")
+
+    def test_bad_lines_skipped_and_trimmed(self):
+        path = vibe.log_path()
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as f:
+            f.write("not json\n{}\n" + json.dumps({"start": 1, "awake": 1}) + "\n")
+        self.assertEqual(len(vibe.read_log()), 1)
+        with mock.patch.object(vibe, "LOG_KEEP", 5):
+            for i in range(10):
+                vibe.append_log({"start": 1000 + i, "awake": 1, "pad": "x" * 500})
+        starts = [e["start"] for e in vibe.read_log()]
+        self.assertEqual(starts[-3:], [1007, 1008, 1009])
+        self.assertLessEqual(len(starts), 5)                      # trimmed
+
+    def test_log_lines_and_command(self):
+        now_ = time.time()
+        vibe.append_log({"start": now_ - 7200, "end": now_ - 3600, "awake": 3600, "mode": "timer",
+                         "what": "timer 1h", "ended": "Time's up", "how": "done", "then": "slept"})
+        vibe.append_log({"start": now_ - 600, "end": now_, "awake": 600, "mode": "watch",
+                         "what": "Claude Code", "ended": "battery at 9%", "how": "battery"})
+        lines = vibe.log_lines(vibe.read_log(), 100)
+        self.assertTrue(lines[0][0].startswith("today"))
+        self.assertIn("awake 1h 10m", lines[0][0])
+        self.assertIn("battery at 9%", lines[1][0])            # newest first
+        self.assertEqual(lines[1][1], "bad")
+        self.assertIn("Time's up · slept", lines[2][0])
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            self.assertEqual(vibe.cmd_log([]), 0)
+            self.assertEqual(vibe.cmd_log(["1"]), 0)
+            self.assertEqual(vibe.cmd_log(["all"]), 0)
+        self.assertIn("Claude Code", out.getvalue())
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(vibe.cmd_log(["lots"]), 2)
+
+
+# --------------------------------------------------------------------------- #
 # Claude: process detection, hooks, activity
 # --------------------------------------------------------------------------- #
 
@@ -406,12 +506,13 @@ class TestClaude(Isolated):
         vibe.record_hook_event("Stop", {}, me)
         with self.fake_claudes([me, parent]):
             self.assertEqual(w.count(), 0)
-            self.assertEqual(w.gone, "Claude Code is waiting for you")
+            self.assertTrue(w.gone.startswith("All 2 Claude sessions ("), w.gone)
+            self.assertTrue(w.gone.endswith(") are waiting for you"), w.gone)
             self.assertEqual(w.grace, 600)           # idle grace, not exit grace
         with self.fake_claudes([]):
             self.assertEqual(w.count(), 0)
             self.assertEqual(w.grace, 120)
-            self.assertEqual(w.done, "Claude Code is done")
+            self.assertTrue(w.done.startswith("Claude Code is done ("), w.done)
 
     def test_session_end_and_stale_files(self):
         me = os.getpid()
@@ -487,6 +588,62 @@ class TestClaude(Isolated):
         st = self.state()
         self.assertEqual((st["at"], st["event"]), (19, "PreToolUse"))
 
+    def test_permission_prompt_means_waiting(self):
+        # the payload Claude Code really sends (captured from a live session)
+        me = os.getpid()
+        vibe.record_hook_event("PreToolUse", {"tool_name": "Bash"}, me, at=1)
+        vibe.record_hook_event("Notification", {"hook_event_name": "Notification",
+                                                "message": "Claude needs your permission",
+                                                "notification_type": "permission_prompt"}, me, at=7)
+        st = self.state()
+        self.assertEqual((st["working"], st["reason"]), (False, "permission"))
+        vibe.record_hook_event("PostToolUse", {}, me, at=30)     # you said yes: it runs
+        self.assertEqual((self.state()["working"], self.state()["reason"]), (True, None))
+
+    def test_other_notifications(self):
+        me = os.getpid()
+        vibe.record_hook_event("UserPromptSubmit", {}, me, at=1)
+        vibe.record_hook_event("Notification", {"notification_type": "auth_success"}, me, at=2)
+        self.assertTrue(self.state()["working"])                 # ignored
+        vibe.record_hook_event("Notification", {"notification_type": "elicitation_dialog"}, me, at=3)
+        self.assertEqual(self.state()["reason"], "question")
+
+    def test_permission_wait_ends_like_any_wait(self):
+        me = os.getpid()
+        vibe.record_hook_event("Notification", {"notification_type": "permission_prompt",
+                                                "cwd": "/home/x/proj"}, me)
+        with self.fake_claudes([me]):
+            w = vibe.ClaudeWatcher(120, 600)
+            self.assertEqual(w.count(), 0)
+            self.assertEqual(w.grace, 600)                        # same 10 minutes
+            self.assertEqual(w.gone, "Claude in /home/x/proj needs your permission")
+            self.assertIn("1 needs your OK", w.describe(0))
+            self.assertEqual(vibe.claude_state_text(vibe.claude_sessions()[0]), "○ needs your OK")
+
+    def test_messages_say_which_claude(self):
+        me, parent = os.getpid(), os.getppid()
+        home = os.path.expanduser("~")
+        vibe.record_hook_event("Stop", {"cwd": f"{home}/coding/site"}, me)
+        vibe.record_hook_event("Stop", {"cwd": f"{home}/coding/api"}, parent)
+        w = vibe.ClaudeWatcher(120, 600)
+        with self.fake_claudes([me]):
+            w.count()
+            self.assertEqual(w.done, "Claude in ~/coding/site is waiting for you")
+        with self.fake_claudes([me, parent]):
+            w.count()
+            names = sorted([("site", me), ("api", parent)], key=lambda t: t[1])
+            self.assertEqual(w.gone, f"All 2 Claude sessions ({names[0][0]}, {names[1][0]}) "
+                                     "are waiting for you")
+        with self.fake_claudes([]):
+            w.count()
+            self.assertIn("~/coding/site", w.done)
+            self.assertIn("~/coding/api", w.done)
+            self.assertTrue(w.done.startswith("Claude Code is done ("))
+        vibe.record_hook_event("UserPromptSubmit", {"cwd": f"{home}/coding/site"}, me)
+        with self.fake_claudes([me]):
+            w.count()
+            self.assertEqual(w.back, "Claude in ~/coding/site is working again")
+
     def test_unknown_events_ignored(self):
         vibe.record_hook_event("Notification", {}, os.getpid())
         self.assertEqual(vibe.read_claude_activity(), {})
@@ -530,13 +687,13 @@ class TestClaudeSettings(Isolated):
 
     def test_install_keeps_everything_else(self):
         other = {"hooks": [{"type": "command", "command": "my-thing"}]}
-        self.write({"theme": "dark", "hooks": {"Stop": [other], "Notification": [other]}})
+        self.write({"theme": "dark", "hooks": {"Stop": [other], "PreCompact": [other]}})
         with self.quiet():
             self.assertEqual(vibe.cmd_hooks(["install"]), 0)
             self.assertEqual(vibe.cmd_hooks(["install"]), 0)     # twice: no duplicates
         data = self.settings()
         self.assertEqual(data["theme"], "dark")
-        self.assertEqual(data["hooks"]["Notification"], [other])
+        self.assertEqual(data["hooks"]["PreCompact"], [other])
         self.assertEqual(len(data["hooks"]["Stop"]), 2)
         self.assertEqual(data["hooks"]["Stop"][0], other)
         self.assertEqual(vibe.hooks_installed(data), list(vibe.HOOK_EVENTS))
@@ -548,7 +705,7 @@ class TestClaudeSettings(Isolated):
         with self.quiet():
             self.assertEqual(vibe.cmd_hooks(["uninstall"]), 0)
         data = self.settings()
-        self.assertEqual(data["hooks"], {"Stop": [other], "Notification": [other]})
+        self.assertEqual(data["hooks"], {"Stop": [other], "PreCompact": [other]})
 
     def test_old_install_counts_as_partial_and_upgrades(self):
         old = {ev: [{"hooks": [{"type": "command", "command": f"{VIBE} hook"}]}]
@@ -711,9 +868,12 @@ class TestCommandLine(Isolated):
 
     @unittest.skipUnless(HAVE_LOCK, "no systemd-inhibit / caffeinate")
     def test_headless_timer(self):
-        r = self.run_vibe("2s", "--headless", "--warn", "0")
+        r = self.run_vibe("2s", "--headless", "--warn", "0", "--at-end", "nothing")
         self.assertEqual(r.returncode, 0)
         self.assertIn("Time's up", r.stdout)
+        [e] = vibe.read_log()
+        self.assertEqual((e["ended"], e["kind"], e["what"]), ("Time's up", "headless", "timer 2s"))
+        self.assertIn("Time's up", self.run_vibe("log").stdout)
 
     @unittest.skipUnless(HAVE_LOCK, "no systemd-inhibit / caffeinate")
     def test_status_and_stop(self):

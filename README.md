@@ -37,6 +37,7 @@ vibe config          show the config file (creates it with the defaults)
 vibe hooks install   let claude mode tell working Claude from waiting Claude
 vibe statusline install   show vibe in Claude Code's status line
 vibe test-push       send a test alert to your phone
+vibe log             past sessions: when, how long, how each one ended
 ```
 
 ## Modes
@@ -74,6 +75,9 @@ vibe test-push       send a test alert to your phone
 | e                | at end: nothing, sleep or lock            |
 | w                | save the current settings as defaults     |
 | r                | reset (stop, back to ∞)                   |
+| a                | all running Claude Code sessions          |
+| g                | history of past sessions                  |
+| H / L            | install the Claude hooks / status line    |
 | ?                | all keys                                  |
 | q / esc          | quit (asks twice while running)           |
 
@@ -121,8 +125,17 @@ hours while a session just sits at the prompt. `vibe hooks` shows what each
 Claude is doing; `vibe hooks uninstall` takes them out again (anything else in
 the file is left alone, and the previous file is kept as `settings.json.vibe-backup`).
 Restart open Claude Code sessions to pick the hooks up; until then they count
-as working. A Claude that's waiting for a permission answer still counts as
-working.
+as working.
+
+A Claude stuck on a permission prompt ("Do you want to proceed?") or a
+question counts as waiting too: leave it unanswered for 10 minutes and the
+machine sleeps, the same as an unanswered prompt. Approve it and it's working
+again. A compaction in the middle of a turn doesn't count as waiting, and
+neither do tool calls (they mark Claude as working, so a turn Claude started by
+itself is never missed).
+
+Messages and alerts say which Claude: "Claude in ~/coding/site needs your
+permission", "All 2 Claude sessions (site, api) are waiting for you".
 
 **Status line.** `vibe statusline install` sets Claude Code's status line to
 `vibe statusline`, which prints `☕ awake · 1h 12m left` / `◆ claude` / `∞`
@@ -139,6 +152,14 @@ when the battery guard stops it, and if the sleep lock is lost. Anyone who
 knows a topic name on ntfy.sh can read it, so pick a long random one (or use
 your own ntfy server). Any URL that accepts a plain-text POST works.
 `vibe test-push` checks the setup.
+
+## History
+
+`vibe log` lists past sessions by day: when each started and ended, how long
+the machine stayed awake, what it was waiting for, and how it ended (time's up,
+Claude done, stopped by you, battery, ...), plus whether it then slept or
+locked the screen. `vibe log 50` or `vibe log all` shows more; `g` shows it in
+the TUI. It's kept in `~/.local/state/vibe/history.jsonl` (the last 1000).
 
 ## Headless, status and stop
 

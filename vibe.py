@@ -96,7 +96,7 @@ FONT = {
 BIG_H = 5
 
 HINTS = [("enter", "press"), ("s", "start/stop"), ("t", "type a time"), ("c", "claude"),
-         ("p", "process"), ("a", "claudes"), ("?", "all keys"), ("q", "quit")]
+         ("p", "process"), ("a", "claudes"), ("g", "log"), ("?", "all keys"), ("q", "quit")]
 PROMPT_HINTS = [("enter", "ok"), ("esc", "cancel"), ("ctrl-u", "clear")]
 
 
@@ -689,10 +689,15 @@ def end_action_command(action: str, mac: bool = IS_MAC) -> list[str] | None:
 # are a backstop that catches any turn we'd otherwise miss; they run async, so
 # Claude never waits on them.
 HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop",
-               "StopFailure", "Interrupt", "SessionEnd")
+               "StopFailure", "Interrupt", "Notification", "SessionEnd")
 ASYNC_HOOK_EVENTS = ("PreToolUse", "PostToolUse")
 WORKING_EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse")
 IDLE_EVENTS = ("SessionStart", "Stop", "StopFailure", "Interrupt")
+# Notification types that mean Claude is stuck until you answer. A permission
+# prompt left alone counts like any other wait: the machine sleeps after
+# claude_idle. Approving it runs the tool, and PostToolUse flips it back.
+WAITING_NOTIFICATIONS = {"permission_prompt": "permission", "elicitation_dialog": "question",
+                         "idle_prompt": None}
 
 
 def activity_dir() -> str:
@@ -744,7 +749,13 @@ def record_hook_event(event: str, data: dict, claude_pid: int, at: float | None 
     a newer one."""
     if event == "SessionStart" and data.get("source") == "compact":
         return      # a compaction, often mid-turn: Claude's state hasn't changed
-    if event in WORKING_EVENTS:
+    reason = None
+    if event == "Notification":
+        kind = data.get("notification_type")
+        if kind not in WAITING_NOTIFICATIONS:
+            return
+        working, reason = False, WAITING_NOTIFICATIONS[kind]
+    elif event in WORKING_EVENTS:
         working = True
     elif event in IDLE_EVENTS:
         working = False
@@ -765,7 +776,7 @@ def record_hook_event(event: str, data: dict, claude_pid: int, at: float | None 
             pass
         st = {"pid": claude_pid, "ident": proc_ident(claude_pid), "working": working,
               "event": event, "at": at, "session": data.get("session_id"),
-              "cwd": data.get("cwd")}
+              "cwd": data.get("cwd"), "reason": reason}
         tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(st, f)
@@ -797,7 +808,6 @@ class ClaudeWatcher(Watcher):
     running one counts; with hooks, ones waiting at the prompt don't."""
     label = "Claude Code"
     until = "Claude Code is done"
-    back = "Claude Code is working again"
 
     def __init__(self, grace: float, idle_grace: float = 600.0) -> None:
         self.exit_grace = grace
@@ -805,21 +815,55 @@ class ClaudeWatcher(Watcher):
         self.total = 0          # Claude processes running
         self.waiting = 0        # ... of which the hooks say are waiting for you
         self.hooked = False     # do we have hook data for any of them?
+        self.sessions: list[dict] = []
+        self.last_seen: list[dict] = []     # for "done": who was running before
 
     @property
     def grace(self) -> float:
         return self.idle_grace if self.total else self.exit_grace
 
+    @staticmethod
+    def who(sessions: list[dict]) -> str:
+        """'Claude in ~/coding/x', or 'All 2 Claude sessions (x, y)'."""
+        folders = [tilde(c.get("cwd") or "") or "?" for c in sessions]
+        if len(folders) == 1:
+            return f"Claude in {folders[0]}"
+        names = [os.path.basename(f.rstrip("/")) or f for f in folders[:3]]
+        more = "…" if len(folders) > 3 else ""
+        return f"All {len(folders)} Claude sessions ({', '.join(names)}{more})"
+
+    def _waiting_text(self) -> str:
+        waiting = [c for c in self.sessions if c["state"] == "waiting"] or self.sessions
+        if len(waiting) == 1:
+            verb = {"permission": "needs your permission",
+                    "question": "has a question for you"}.get(waiting[0].get("reason") or "",
+                                                              "is waiting for you")
+            return f"{self.who(waiting)} {verb}"
+        return f"{self.who(waiting)} are waiting for you"
+
     @property
     def gone(self) -> str:
-        return "Claude Code is waiting for you" if self.total else "No Claude Code running"
+        return self._waiting_text() if self.total else "No Claude Code running"
 
     @property
     def done(self) -> str:
-        return "Claude Code is waiting for you" if self.total else "Claude Code is done"
+        if self.total:
+            return self._waiting_text()
+        if self.last_seen:
+            return f"Claude Code is done ({', '.join(tilde(c.get('cwd') or '') or '?' for c in self.last_seen[:3])})"
+        return "Claude Code is done"
+
+    @property
+    def back(self) -> str:
+        working = [c for c in self.sessions if c["state"] != "waiting"]
+        return f"{self.who(working)} is working again" if len(working) == 1 else \
+            "Claude Code is working again"
 
     def count(self) -> int:
         sessions = claude_sessions()
+        self.sessions = sessions
+        if sessions:
+            self.last_seen = sessions
         self.total = len(sessions)
         self.hooked = any(c["state"] != "unknown" for c in sessions)
         # no hook data for a process (started before the hooks): assume working
@@ -831,8 +875,11 @@ class ClaudeWatcher(Watcher):
             return "no Claude Code running"
         if not self.hooked:
             return "1 Claude Code running" if n == 1 else f"{n} Claude Code sessions running"
+        asking = sum(1 for c in self.sessions if c.get("reason"))
         parts = ([f"{n} working"] if n else []) + \
-                ([f"{self.waiting} waiting for you"] if self.waiting else [])
+                ([f"{self.waiting - asking} waiting for you"] if self.waiting - asking else []) + \
+                ([f"{asking} needs your OK" if asking == 1 else f"{asking} need your OK"]
+                 if asking else [])
         return "Claude Code: " + " · ".join(parts)
 
 
@@ -1065,6 +1112,53 @@ class Inhibitor:
 
 
 # --------------------------------------------------------------------------- #
+# history: one JSON line per session (`vibe log`)
+# --------------------------------------------------------------------------- #
+
+LOG_KEEP = 1000          # sessions kept in the history file
+
+
+def log_path() -> str:
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local",
+                                                            "state")
+    return os.path.join(base, APP_NAME, "history.jsonl")
+
+
+def append_log(entry: dict) -> None:
+    path = log_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        if os.path.getsize(path) > 400 * LOG_KEEP:      # trim now and then
+            with open(path, encoding="utf-8") as f:
+                lines = f.readlines()[-LOG_KEEP:]
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.writelines(lines)
+            os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def read_log() -> list[dict]:
+    try:
+        with open(log_path(), encoding="utf-8") as f:
+            raw = f.readlines()
+    except OSError:
+        return []
+    out = []
+    for line in raw:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and isinstance(e.get("start"), (int, float)):
+            out.append(e)
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # a session: the state shared by the TUI and the headless runner
 # --------------------------------------------------------------------------- #
 
@@ -1076,6 +1170,8 @@ class Session:
         self.inh = inhibitor
         self.cfg = cfg
         self.interactive = interactive
+        self.kind = "tui"           # for the history: tui | headless | wrap
+        self.held_log: dict | None = None   # ended, waiting to see if the sleep / lock ran
         self.emit = lambda text, kind="accent", secs=MSG_SECONDS, sticky=False: None
         self.bell = lambda: None
         inhibitor.screen = cfg.screen
@@ -1215,17 +1311,32 @@ class Session:
             self.say(f"Staying awake until {self.watcher.until}", "good")
         return True
 
-    def stop(self) -> float:
+    def stop(self, why: str = "stopped by you", how: str = "stopped") -> float:
         """Release the lock. Returns time that was left on the timer."""
         if not self.running:
             return self.remaining
         left = self.remaining_now()
         self.inh.stop()
-        self._halt(left)
+        self._halt(left, why, how)
         return left
 
-    def _halt(self, left: float) -> None:
-        self.awake_total += self.elapsed()
+    def target_label(self) -> str:
+        if self.mode == "inf":
+            return "∞"
+        if self.mode == "timer":
+            return f"timer {human(self.total)}"
+        return self.watcher.label if self.watcher else "?"
+
+    def _halt(self, left: float, why: str, how: str) -> None:
+        awake = self.elapsed()
+        entry = {"start": round(time.time() - awake, 1), "end": round(time.time(), 1),
+                 "awake": round(awake, 1), "mode": self.mode, "what": self.target_label(),
+                 "ended": why, "how": how, "kind": self.kind}
+        if how == "done" and END_ACTION_VERB.get(self.cfg.on_end):
+            self.held_log = entry       # written once we know if the sleep / lock ran
+        else:
+            append_log(entry)
+        self.awake_total += awake
         self.running = False
         self.started_at = None
         self.end_at = None
@@ -1234,7 +1345,7 @@ class Session:
             self.remaining = left
 
     def _lost(self, err: str) -> None:
-        self._halt(self.remaining_now())
+        self._halt(self.remaining_now(), f"sleep lock lost: {err}", "lost")
         self.say(f"Sleep lock was lost: {err}", "bad", sticky=True)
         self.alert(f"Sleep lock was lost ({err}) — your machine may sleep.")
 
@@ -1247,7 +1358,7 @@ class Session:
         self.say(f"Stopped — your PC can sleep normally{extra}", "warn")
 
     def reset(self) -> None:
-        self.stop()
+        self.stop("reset")
         self.cancel_pending(quiet=True)
         self.mode = "inf"
         self.watcher = None
@@ -1408,7 +1519,7 @@ class Session:
 
     def finish(self, what: str) -> None:
         """A session ended by itself (timer, Claude done, process exited)."""
-        self.stop()
+        self.stop(what, "done")
         if self.mode == "timer":
             self.remaining = 0.0
         self.say(f"{what} — your machine can sleep again", "good", secs=30)
@@ -1423,10 +1534,19 @@ class Session:
             if not self.interactive:
                 self.say(f"{verb} in {END_ACTION_DELAY}s — Ctrl-C to cancel", "warn")
 
+    def flush_log(self, then: str | None = None) -> None:
+        """Write a session that was waiting on its end-of-session sleep / lock."""
+        if self.held_log is not None:
+            if then:
+                self.held_log["then"] = then
+            append_log(self.held_log)
+            self.held_log = None
+
     def cancel_pending(self, quiet: bool = False) -> None:
         if self.pending:
             action = self.pending[0]
             self.pending = None
+            self.flush_log(f"{'sleep' if action == 'sleep' else 'lock'} cancelled")
             if not quiet:
                 self.say(f"Cancelled — not going to {'sleep' if action == 'sleep' else 'lock'}",
                          "accent")
@@ -1437,6 +1557,7 @@ class Session:
         cmd = end_action_command(action, mac=self.inh.mac)
         if cmd is None:
             self.say(f"Can't {action}: no tool for it on this system", "bad", secs=10)
+            self.flush_log(f"couldn't {action}")
             return
         try:
             self.action_proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
@@ -1444,8 +1565,10 @@ class Session:
                                                 stderr=subprocess.PIPE, start_new_session=True)
         except OSError as e:
             self.say(f"Can't {action}: {e}", "bad", secs=10)
+            self.flush_log(f"couldn't {action}")
             return
         self.action = action
+        self.flush_log("slept" if action == "sleep" else "locked the screen")
         self.say(f"{END_ACTION_VERB[action]}…", "accent")
 
     def check_action(self) -> None:
@@ -1477,7 +1600,7 @@ class Session:
         self.poll_battery()
         if self.running and self.battery_low():
             pct = self.battery[0]
-            self.stop()
+            self.stop(f"battery at {pct}%", "battery")
             self.say(f"Battery at {pct}% — stopped so your machine can sleep "
                      f"(limit {self.cfg.battery}%)", "bad", sticky=True)
             self.alert(f"Battery at {pct}% — vibe stopped keeping your machine awake.")
@@ -1819,12 +1942,18 @@ def claude_sessions() -> list[dict]:
         else:
             state, since = ("working" if st.get("working") else "waiting"), st.get("at")
         cwd = (st or {}).get("cwd") or process_cwd(pid)
-        out.append({"pid": pid, "state": state, "since": since, "cwd": cwd})
+        reason = st.get("reason") if st and state == "waiting" else None
+        out.append({"pid": pid, "state": state, "since": since, "cwd": cwd, "reason": reason})
     return sorted(out, key=lambda d: d["pid"])
 
 
 CLAUDE_STATE_TEXT = {"working": "● working", "waiting": "○ waiting for you",
                      "unknown": "? no hook data"}
+CLAUDE_REASON_TEXT = {"permission": "○ needs your OK", "question": "○ has a question"}
+
+
+def claude_state_text(c: dict) -> str:
+    return CLAUDE_REASON_TEXT.get(c.get("reason") or "", CLAUDE_STATE_TEXT[c["state"]])
 
 
 def cmd_hook() -> int:
@@ -1870,7 +1999,7 @@ def cmd_hooks(args: list[str]) -> int:
               "working from waiting")
     for c in claude_sessions():
         since = f"for {human(time.time() - c['since'])}" if c["since"] else ""
-        print(f"claude {c['pid']:<8} {CLAUDE_STATE_TEXT[c['state']]:<18} {since:<12} "
+        print(f"claude {c['pid']:<8} {claude_state_text(c):<18} {since:<12} "
               f"{tilde(c['cwd'])}")
     return 0
 
@@ -1910,6 +2039,56 @@ def cmd_statusline(args: list[str]) -> int:
     except (OSError, ValueError) as e:
         print(f"vibe: {e}", file=sys.stderr)
         return 1
+    return 0
+
+
+LOG_STYLE = {"done": "good", "stopped": "dim", "quit": "dim", "battery": "bad", "lost": "bad"}
+
+
+def log_lines(entries: list[dict], width: int = 100) -> list[tuple[str, str]]:
+    """The history as (text, style) lines, newest day first. Styles: day,
+    total, good, dim, bad."""
+    lines: list[tuple[str, str]] = []
+    days: dict = {}
+    for e in entries:
+        days.setdefault(datetime.fromtimestamp(e["start"]).date(), []).append(e)
+    what_w = 22
+    for day in sorted(days, reverse=True):
+        rows = sorted(days[day], key=lambda e: e["start"], reverse=True)
+        total = sum(float(e.get("awake") or 0) for e in rows)
+        title = "today" if day == datetime.now().date() else day.strftime("%a %d %b")
+        lines.append((f"{title:<{width - 18}}awake {human(total):>6}"[:width], "day"))
+        for e in rows:
+            start = datetime.fromtimestamp(e["start"]).strftime("%H:%M")
+            end = datetime.fromtimestamp(e.get("end") or e["start"]).strftime("%H:%M")
+            what = str(e.get("what") or "")
+            what = what if len(what) <= what_w else what[:what_w - 1] + "…"
+            ended = str(e.get("ended") or "")
+            if e.get("then"):
+                ended += f" · {e['then']}"
+            text = f"  {start} → {end}  {human(float(e.get('awake') or 0)):>7}  {what:<{what_w}}  {ended}"
+            if len(text) > width:
+                text = text[:width - 1] + "…"
+            lines.append((text, LOG_STYLE.get(str(e.get("how")), "dim")))
+        lines.append(("", "dim"))
+    return lines[:-1]
+
+
+def cmd_log(args: list[str]) -> int:
+    if len(args) > 1 or (args and args[0] != "all" and not args[0].isdigit()):
+        print("usage: vibe log [N | all]   (default: the last 20 sessions)", file=sys.stderr)
+        return 2
+    entries = read_log()
+    if not entries:
+        print(f"vibe: no sessions yet (the history lives in {tilde(log_path())})")
+        return 0
+    if not args or args[0] != "all":
+        entries = entries[-(int(args[0]) if args else 20):]
+    color = sys.stdout.isatty()
+    ansi = {"day": "\x1b[1;35m", "good": "\x1b[32m", "bad": "\x1b[31m", "dim": "\x1b[2m"}
+    width = shutil.get_terminal_size((100, 24)).columns
+    for text, style in log_lines(entries, width):
+        print(f"{ansi[style]}{text}\x1b[0m" if color and text else text)
     return 0
 
 
@@ -1968,6 +2147,7 @@ HELP = [
     ("e", "what happens when a session ends"),
     ("w", "save these settings as defaults"),
     ("a", "all running Claude Code sessions"),
+    ("g", "history: past sessions and how they ended"),
     ("H / L", "install the Claude hooks / status line"),
     ("r", "reset"),
     ("q / esc", "quit (asks twice while awake)"),
@@ -1992,6 +2172,7 @@ class App:
         self.prompt: Prompt | None = None
         self.show_help = False
         self.show_claudes = False
+        self.show_log = False
         self.claudes: list[dict] = []
         self.integ = (True, "vibe")          # hooks installed, status line owner
         self.next_claudes = 0.0
@@ -2216,7 +2397,7 @@ class App:
         if Signals.stop:
             Signals.stop = False
             if self.s.running:
-                self.s.stop()
+                self.s.stop("stopped with `vibe stop`")
                 self.s.say("Stopped by `vibe stop` — your PC can sleep normally", "warn", secs=10)
         self.s.tick()
         t = now()
@@ -2289,10 +2470,10 @@ class App:
         if ch in (ord("H"), ord("L")) and not self.prompt:
             self.install("hooks" if ch == ord("H") else "status line")
             return False
-        if self.show_help or self.show_claudes:
+        if self.show_help or self.show_claudes or self.show_log:
             if ch == curses.KEY_MOUSE:
                 self._drain_mouse()
-            self.show_help = self.show_claudes = False
+            self.show_help = self.show_claudes = self.show_log = False
             return False
         if self.prompt:
             self.prompt_key(ch)
@@ -2329,6 +2510,8 @@ class App:
             self.show_help = True
         elif ch in (ord("a"), ord("A")):
             self.show_claudes = True
+        elif ch in (ord("g"), ord("G")):
+            self.show_log = True
         elif ch == 12:                                         # Ctrl-L
             self.scr.clear()
         return False
@@ -2573,6 +2756,10 @@ class App:
             self.draw_claudes_view(h, w)
             self.scr.refresh()
             return
+        if self.show_log:
+            self.draw_log_view(h, w)
+            self.scr.refresh()
+            return
         if h < 14 or w < 40:
             self.draw_tiny(h, w)
             self.scr.refresh()
@@ -2751,7 +2938,7 @@ class App:
             if len(folder) > folder_w:
                 folder = "…" + folder[-(folder_w - 1):]
             self.put_segments(ry, x, [(str(c["pid"]).ljust(cols[0]), self.c["text"]),
-                                      (CLAUDE_STATE_TEXT[c["state"]].ljust(cols[1]),
+                                      (claude_state_text(c).ljust(cols[1]),
                                        state_attr[c["state"]]),
                                       (since.ljust(cols[2]), self.c["dim"]),
                                       (folder, self.c["text"])])
@@ -2785,6 +2972,26 @@ class App:
             self.center(y, text, attr)
             y += 1
         self.center(y + 1, "press any key to go back", self.c["dim"])
+
+    def draw_log_view(self, h: int, w: int) -> None:
+        tw = min(w - 4, 100)
+        x = (w - tw) // 2
+        lines = log_lines(read_log(), tw)
+        if not lines:
+            lines = [("no sessions yet", "dim")]
+        room = max(1, h - 5)
+        cut = len(lines) > room
+        lines = lines[:room - 1] if cut else lines
+        top = max(0, (h - len(lines) - 4) // 2)
+        self.put(top, x, "HISTORY", self.c["pink"])
+        self.put(top, x + 9, "newest first · `vibe log all` for everything", self.c["dim"])
+        attr = {"day": self.c["accent"], "good": self.c["good"], "bad": self.c["bad"],
+                "dim": self.c["dim"]}
+        for i, (text, style) in enumerate(lines):
+            self.put(top + 2 + i, x, text, attr[style])
+        if cut:
+            self.put(top + 2 + len(lines), x, "…", self.c["dim"])
+        self.center(top + len(lines) + 3 + cut, "press any key to go back", self.c["dim"])
 
     def draw_help(self, h: int, w: int) -> None:
         step = compact(self.cfg.step)
@@ -2841,7 +3048,7 @@ class App:
                     break
         except KeyboardInterrupt:
             pass
-        self.s.stop()
+        self.s.stop("vibe closed", "quit")
 
 
 # --------------------------------------------------------------------------- #
@@ -2871,7 +3078,7 @@ def run_headless(s: Session, state: StateFile, child: subprocess.Popen | None = 
         if Signals.stop:
             Signals.stop = False
             if s.running:
-                s.stop()
+                s.stop("stopped with `vibe stop`")
                 s.say("stopped by `vibe stop` — your machine can sleep normally", "warn")
         if Signals.interrupt:
             Signals.interrupt = False
@@ -2879,7 +3086,7 @@ def run_headless(s: Session, state: StateFile, child: subprocess.Popen | None = 
                 s.cancel_pending()
             elif child is None or child.poll() is not None:
                 if s.running:
-                    s.stop()
+                    s.stop("stopped with Ctrl-C")
                     s.say("stopped — your machine can sleep normally", "warn")
                 break
         s.tick()
@@ -2887,7 +3094,7 @@ def run_headless(s: Session, state: StateFile, child: subprocess.Popen | None = 
         if not s.busy and (child is None or child.poll() is not None):
             break
         time.sleep(0.1 if child is not None else 0.25)
-    s.stop()
+    s.stop("vibe closed", "quit")
 
 
 def run_wrapped(cmd: list[str], s: Session, state: StateFile,
@@ -2934,6 +3141,7 @@ other commands:
   vibe hooks             show whether the hooks are installed, and what each Claude is doing
   vibe statusline install  show vibe's state in Claude Code's status line
   vibe test-push [URL]   send a test alert to your phone (ntfy)
+  vibe log [N | all]     past sessions: when, how long, and how each one ended
 """
 
 
@@ -2975,7 +3183,8 @@ def main(argv: list[str] | None = None) -> int:
         argv, cmd = argv[:i], argv[i + 1:]
 
     simple = {"status": cmd_status, "stop": cmd_stop, "config": cmd_config, "hook": cmd_hook}
-    with_args = {"hooks": cmd_hooks, "statusline": cmd_statusline, "test-push": cmd_test_push}
+    with_args = {"hooks": cmd_hooks, "statusline": cmd_statusline, "test-push": cmd_test_push,
+                 "log": cmd_log}
     if argv[:1] and cmd is None:
         if argv[0] in simple:
             if len(argv) > 1:
@@ -3045,6 +3254,7 @@ def main(argv: list[str] | None = None) -> int:
     inhibitor = Inhibitor()
     session = Session(inhibitor, cfg, interactive=not headless)
     state = StateFile("wrap" if cmd is not None else "headless" if headless else "tui")
+    session.kind = state.kind
     rc = 0
     try:
         if cmd is not None:
@@ -3069,7 +3279,8 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
-        session.stop()
+        session.stop("vibe closed", "quit")
+        session.flush_log()
         inhibitor.stop()
         state.remove()
         session.flush_pushes()
