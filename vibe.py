@@ -552,6 +552,19 @@ def _proc_stat(pid: int) -> tuple[str, str] | None:
     return (fields[0], fields[19]) if len(fields) > 19 else None
 
 
+def process_stopped(pid: int) -> bool:
+    """Is the process suspended (Ctrl-Z / SIGSTOP)? It can't do anything then."""
+    if HAS_PROC:
+        st = _proc_stat(pid)
+        return st is not None and st[0] in ("T", "t")
+    try:
+        out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True,
+                             text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.startswith("T")
+
+
 def proc_ident(pid: int) -> str | None:
     """Something that changes if the pid gets reused (Linux only)."""
     st = _proc_stat(pid) if HAS_PROC else None
@@ -825,6 +838,7 @@ class ClaudeWatcher(Watcher):
         self.hooked = False     # do we have hook data for any of them?
         self.sessions: list[dict] = []
         self.last_seen: list[dict] = []     # for "done": who was running before
+        self.suspended = 0                  # stopped with Ctrl-Z: not counted
 
     @property
     def grace(self) -> float:
@@ -851,7 +865,9 @@ class ClaudeWatcher(Watcher):
 
     @property
     def gone(self) -> str:
-        return self._waiting_text() if self.total else "No Claude Code running"
+        if self.total:
+            return self._waiting_text()
+        return "Claude Code is suspended (Ctrl-Z)" if self.suspended else "No Claude Code running"
 
     @property
     def done(self) -> str:
@@ -863,12 +879,15 @@ class ClaudeWatcher(Watcher):
 
     @property
     def back(self) -> str:
-        working = [c for c in self.sessions if c["state"] != "waiting"]
+        working = [c for c in self.sessions if c["state"] in ("working", "unknown")]
         return f"{self.who(working)} is working again" if len(working) == 1 else \
             "Claude Code is working again"
 
     def count(self) -> int:
-        sessions = claude_sessions()
+        everything = claude_sessions()
+        # a suspended Claude (Ctrl-Z) can't work or answer: leave it out
+        sessions = [c for c in everything if c["state"] != "suspended"]
+        self.suspended = len(everything) - len(sessions)
         self.sessions = sessions
         if sessions:
             self.last_seen = sessions
@@ -879,15 +898,17 @@ class ClaudeWatcher(Watcher):
         return self.total - self.waiting
 
     def describe(self, n: int) -> str:
+        frozen = f"{self.suspended} suspended (Ctrl-Z)" if self.suspended else ""
         if self.total == 0:
-            return "no Claude Code running"
+            return f"Claude Code: {frozen}" if frozen else "no Claude Code running"
         if not self.hooked:
-            return "1 Claude Code running" if n == 1 else f"{n} Claude Code sessions running"
+            text = "1 Claude Code running" if n == 1 else f"{n} Claude Code sessions running"
+            return f"{text} · {frozen}" if frozen else text
         asking = sum(1 for c in self.sessions if c.get("reason"))
         parts = ([f"{n} working"] if n else []) + \
                 ([f"{self.waiting - asking} waiting for you"] if self.waiting - asking else []) + \
                 ([f"{asking} needs your OK" if asking == 1 else f"{asking} need your OK"]
-                 if asking else [])
+                 if asking else []) + ([frozen] if frozen else [])
         return "Claude Code: " + " · ".join(parts)
 
 
@@ -1986,7 +2007,7 @@ def process_cwd(pid: int) -> str:
 
 
 def claude_sessions() -> list[dict]:
-    """Every running Claude Code: pid, state (working / waiting / unknown),
+    """Every running Claude Code: pid, state (working / waiting / suspended / unknown),
     since (epoch of the last hook event, or None) and its folder."""
     activity = read_claude_activity()
     out = []
@@ -1998,6 +2019,9 @@ def claude_sessions() -> list[dict]:
             state, since = "unknown", None
         else:
             state, since = ("working" if st.get("working") else "waiting"), st.get("at")
+        if process_stopped(pid):
+            # Ctrl-Z fires no hook: whatever it was doing, it's frozen now
+            state = "suspended"
         cwd = (st or {}).get("cwd") or process_cwd(pid)
         reason = st.get("reason") if st and state == "waiting" else None
         out.append({"pid": pid, "state": state, "since": since, "cwd": cwd, "reason": reason,
@@ -2006,7 +2030,7 @@ def claude_sessions() -> list[dict]:
 
 
 CLAUDE_STATE_TEXT = {"working": "● working", "waiting": "○ waiting for you",
-                     "unknown": "? no hook data"}
+                     "suspended": "⏸ suspended", "unknown": "? no hook data"}
 CLAUDE_REASON_TEXT = {"permission": "○ needs your OK", "question": "○ has a question"}
 
 
@@ -2458,7 +2482,8 @@ class App:
 
     def refresh_claudes(self) -> None:
         self.next_claudes = now() + WATCH_POLL
-        self.claudes = claude_sessions()
+        # suspended ones last, so the table shows the ones that matter
+        self.claudes = sorted(claude_sessions(), key=lambda c: c["state"] == "suspended")
         self.integ = integration_status()
 
     def install(self, what: str) -> None:
@@ -3014,7 +3039,7 @@ class App:
         rows = self.claudes
         shown = rows if len(rows) <= max_rows else rows[:max_rows - 1]
         state_attr = {"working": self.c["good"], "waiting": self.c["warn"],
-                      "unknown": self.c["dim"]}
+                      "suspended": self.c["dim"], "unknown": self.c["dim"]}
         for i, c in enumerate(shown):
             ry = y + 2 + i
             since = human(time.time() - c["since"]) if c["since"] else "—"

@@ -135,6 +135,10 @@ again. A compaction in the middle of a turn doesn't count as waiting, and
 neither do tool calls (they mark Claude as working, so a turn Claude started by
 itself is never missed).
 
+A Claude you suspend with Ctrl-Z shows as "⏸ suspended" and counts for
+nothing: it can't work or answer, so it neither keeps the machine awake nor
+counts as waiting. `fg` brings it back to whatever it was doing.
+
 Messages and alerts say which Claude: "Claude in ~/coding/site needs your
 permission", "All 2 Claude sessions (site, api) are waiting for you".
 

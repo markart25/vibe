@@ -8,6 +8,7 @@ import http.server
 import io
 import json
 import os
+import signal
 import shutil
 import subprocess
 import sys
@@ -714,6 +715,40 @@ class TestClaude(Isolated):
         cfg = vibe.Config()
         cfg.claude_push = False
         self.assertIn("claude_push = no", cfg.render())
+
+    def test_ctrl_z_suspended_claude_counts_for_nothing(self):
+        child = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        # suspended mid-turn: the hooks last said "working", and Ctrl-Z fires none
+        vibe.record_hook_event("UserPromptSubmit", {"cwd": "/x"}, child.pid)
+        s, sent = self.push_session()
+        w = vibe.ClaudeWatcher(120, 600)
+        with self.fake_claudes([child.pid]):
+            self.assertEqual(w.count(), 1)
+            self.look(s)
+            os.kill(child.pid, signal.SIGTSTP)              # what Ctrl-Z sends
+            for _ in range(100):
+                if vibe.process_stopped(child.pid):
+                    break
+                time.sleep(0.02)
+            [c] = vibe.claude_sessions()
+            self.assertEqual(c["state"], "suspended")
+            self.assertEqual(vibe.claude_state_text(c), "⏸ suspended")
+            self.assertEqual(w.count(), 0)                   # doesn't keep you awake
+            self.assertEqual((w.total, w.suspended), (0, 1))
+            self.assertEqual(w.describe(0), "Claude Code: 1 suspended (Ctrl-Z)")
+            self.assertEqual(w.gone, "Claude Code is suspended (Ctrl-Z)")
+            self.look(s)
+            self.assertEqual(sent, [])                       # and isn't "done"
+            os.kill(child.pid, signal.SIGCONT)               # fg
+            for _ in range(100):
+                if not vibe.process_stopped(child.pid):
+                    break
+                time.sleep(0.02)
+            self.assertEqual(w.count(), 1)                   # working again
+            self.look(s)
+            self.assertEqual(sent, [])
 
     def test_unknown_events_ignored(self):
         vibe.record_hook_event("Notification", {}, os.getpid())
