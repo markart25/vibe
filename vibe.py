@@ -384,7 +384,8 @@ push = {push}
 
 # With push set: also send a message to your phone each time a Claude finishes
 # or stops at a permission prompt or question (needs `vibe hooks install`).
-# Turn it off with the "phone" button (n) while you're at the computer.
+# Turn them all off with the "phone" button (n) while you're at the computer, or
+# mute single chats in the list of Claudes (a).
 claude_push = {claude_push}
 """
 
@@ -846,13 +847,16 @@ class ClaudeWatcher(Watcher):
 
     @staticmethod
     def who(sessions: list[dict]) -> str:
-        """'Claude in ~/coding/x', or 'All 2 Claude sessions (x, y)'."""
-        folders = [tilde(c.get("cwd") or "") or "?" for c in sessions]
-        if len(folders) == 1:
-            return f"Claude in {folders[0]}"
-        names = [os.path.basename(f.rstrip("/")) or f for f in folders[:3]]
-        more = "…" if len(folders) > 3 else ""
-        return f"All {len(folders)} Claude sessions ({', '.join(names)}{more})"
+        """'Claude “Fix nav” in ~/coding/x', or 'All 2 Claude sessions (x: Fix nav, y)'."""
+        if len(sessions) == 1:
+            return claude_who(sessions[0])
+        names = []
+        for c in sessions[:3]:
+            path = tilde(c.get("cwd") or "") or "?"
+            folder = os.path.basename(path.rstrip("/")) or path
+            names.append(f"{folder}: {c['name']}" if c.get("name") else folder)
+        more = "…" if len(sessions) > 3 else ""
+        return f"All {len(sessions)} Claude sessions ({', '.join(names)}{more})"
 
     def _waiting_text(self) -> str:
         waiting = [c for c in self.sessions if c["state"] == "waiting"] or self.sessions
@@ -874,7 +878,7 @@ class ClaudeWatcher(Watcher):
         if self.total:
             return self._waiting_text()
         if self.last_seen:
-            return f"Claude Code is done ({', '.join(tilde(c.get('cwd') or '') or '?' for c in self.last_seen[:3])})"
+            return f"Claude Code is done ({', '.join(claude_where(c) for c in self.last_seen[:3])})"
         return "Claude Code is done"
 
     @property
@@ -1536,18 +1540,40 @@ class Session:
         else:
             self.say("The screen can turn off — the machine still stays awake", "accent")
 
-    def toggle_claude_push(self) -> None:
+    def push_ready(self) -> bool:
         if not self.cfg.push:
             self.say("Set push = <your ntfy topic URL> in the config first "
                      "(`vibe config`, then `vibe test-push`)", "warn", secs=10)
+        return bool(self.cfg.push)
+
+    def toggle_mute(self, c: dict) -> None:
+        """Phone messages on / off for one chat (a row of claude_sessions())."""
+        if not self.push_ready():
+            return
+        mute = not c["muted"]
+        try:
+            set_muted(c["chat"], mute)
+        except OSError as e:
+            self.say(f"Couldn't save that: {e.strerror}", "bad", secs=8)
+            return
+        c["muted"] = mute
+        if mute:
+            self.say(f"No phone messages from {claude_who(c)}", "accent")
+        elif self.cfg.claude_push:
+            self.say(f"Phone messages on for {claude_who(c)}", "good")
+        else:
+            self.say("Unmuted, but phone messages are off for every chat — press n", "warn")
+
+    def toggle_claude_push(self) -> None:
+        if not self.push_ready():
             return
         self.cfg.claude_push = not self.cfg.claude_push
         if self.cfg.claude_push:
             self.claude_seen = None
             self.claude_push_since = time.time()
-            self.say("Your phone gets a message when a Claude finishes or needs your OK", "good")
+            self.say("Your phone gets a message when a Claude finishes or needs your OK (mute one: a)", "good")
         else:
-            self.say("No phone message for each Claude — you're at the computer", "accent")
+            self.say("No phone messages from any Claude — you're at the computer", "accent")
 
     def poll_claude_push(self) -> None:
         """Phone message when a Claude finishes a turn or stops at a
@@ -1572,6 +1598,8 @@ class Session:
                 continue
             if c["event"] == "Notification" and not c.get("reason"):
                 continue                            # "still idle" reminders etc.
+            if c["muted"]:
+                continue
             text = claude_push_text(c)
             self.send_push(text)
             self.say(f"Sent to your phone: {text}", "accent", secs=15)
@@ -2006,10 +2034,61 @@ def process_cwd(pid: int) -> str:
     return ""
 
 
+def claude_chat(pid: int) -> tuple[str, str]:
+    """(session id, chat name) of a running Claude, from the file Claude Code
+    keeps per process. Either is '' if it isn't known."""
+    path = os.path.join(os.path.dirname(claude_settings_path()), "sessions", f"{pid}.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return "", ""
+    if not isinstance(data, dict):
+        return "", ""
+    started, ident = str(data.get("procStart") or ""), proc_ident(pid)
+    if ident and started.isdigit() and started != ident:
+        return "", ""           # left behind by an older process with this PID
+    session, name = data.get("sessionId"), data.get("name")
+    name = " ".join(name.split()) if isinstance(name, str) else ""
+    name = "".join(ch for ch in name if ch.isprintable())
+    if len(name) > CHAT_NAME_MAX:
+        name = name[:CHAT_NAME_MAX - 1] + "…"
+    return (session if isinstance(session, str) else ""), name
+
+
+# Chats whose phone messages are off. Kept by session id, so a chat stays muted
+# when you resume it, and shared by every running vibe.
+
+def muted_path() -> str:
+    return os.path.join(os.path.dirname(log_path()), "muted.json")
+
+
+def read_muted() -> list[str]:
+    try:
+        with open(muted_path(), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    return [k for k in data if isinstance(k, str)] if isinstance(data, list) else []
+
+
+def set_muted(chat: str, on: bool) -> None:
+    """Raises OSError if it can't be saved."""
+    path = muted_path()
+    keep = [k for k in read_muted() if k != chat] + ([chat] if on else [])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(keep[-MUTED_KEEP:], f)
+    os.replace(tmp, path)
+
+
 def claude_sessions() -> list[dict]:
     """Every running Claude Code: pid, state (working / waiting / suspended / unknown),
-    since (epoch of the last hook event, or None) and its folder."""
+    since (epoch of the last hook event, or None), its folder, its chat name
+    and whether that chat's phone messages are muted."""
     activity = read_claude_activity()
+    muted = set(read_muted())
     out = []
     for pid, name, argv in list_processes():
         if not is_claude(name, argv):
@@ -2024,8 +2103,12 @@ def claude_sessions() -> list[dict]:
             state = "suspended"
         cwd = (st or {}).get("cwd") or process_cwd(pid)
         reason = st.get("reason") if st and state == "waiting" else None
+        session, chat_name = claude_chat(pid)
+        # no session id (old Claude Code, no hooks): mute just this process
+        chat = session or (st or {}).get("session") or f"pid-{pid}-{proc_ident(pid)}"
         out.append({"pid": pid, "state": state, "since": since, "cwd": cwd, "reason": reason,
-                    "event": (st or {}).get("event")})
+                    "event": (st or {}).get("event"), "chat": chat, "name": chat_name,
+                    "muted": chat in muted})
     return sorted(out, key=lambda d: d["pid"])
 
 
@@ -2036,10 +2119,22 @@ CLAUDE_REASON_TEXT = {"permission": "○ needs your OK", "question": "○ has a 
 
 CLAUDE_PUSH_POLL = 2.0          # seconds between looks for a Claude that stopped
 CLAUDE_PUSH_EVENTS = ("Stop", "StopFailure", "Notification")
+CHAT_NAME_MAX = 60
+MUTED_KEEP = 500                # muted chats remembered
+
+
+def claude_where(c: dict) -> str:
+    """'“Fix nav” in ~/coding/x', or just the folder if the chat has no name yet."""
+    folder = tilde(c.get("cwd") or "") or "?"
+    return f"“{c['name']}” in {folder}" if c.get("name") else folder
+
+
+def claude_who(c: dict) -> str:
+    return f"Claude {claude_where(c)}" if c.get("name") else f"Claude in {claude_where(c)}"
 
 
 def claude_push_text(c: dict) -> str:
-    who = f"Claude in {tilde(c.get('cwd') or '') or '?'}"
+    who = claude_who(c)
     if c.get("reason") == "permission":
         return f"{who} needs your permission"
     if c.get("reason") == "question":
@@ -2242,9 +2337,9 @@ HELP = [
     ("d", "keep the screen on too"),
     ("b", "battery limit"),
     ("e", "what happens when a session ends"),
-    ("n", "phone message when a Claude finishes / needs your OK"),
+    ("n", "phone messages from your Claudes: all on / off"),
     ("w", "save these settings as defaults"),
-    ("a", "all running Claude Code sessions"),
+    ("a", "all running Claudes, and phone messages per chat"),
     ("g", "history: past sessions and how they ended"),
     ("H / L", "install the Claude hooks / status line"),
     ("r", "reset"),
@@ -2272,6 +2367,8 @@ class App:
         self.show_claudes = False
         self.show_log = False
         self.claudes: list[dict] = []
+        self.claude_sel: int | None = None   # selected PID in the claudes view
+        self.claude_hits: dict[int, int] = {}    # screen line -> PID, for clicks
         self.integ = (True, "vibe")          # hooks installed, status line owner
         self.next_claudes = 0.0
 
@@ -2577,10 +2674,13 @@ class App:
         if ch in (ord("H"), ord("L")) and not self.prompt:
             self.install("hooks" if ch == ord("H") else "status line")
             return False
-        if self.show_help or self.show_claudes or self.show_log:
+        if self.show_claudes:
+            self.claudes_key(ch)
+            return False
+        if self.show_help or self.show_log:
             if ch == curses.KEY_MOUSE:
                 self._drain_mouse()
-            self.show_help = self.show_claudes = self.show_log = False
+            self.show_help = self.show_log = False
             return False
         if self.prompt:
             self.prompt_key(ch)
@@ -2622,6 +2722,40 @@ class App:
         elif ch == 12:                                         # Ctrl-L
             self.scr.clear()
         return False
+
+    def selected_claude(self) -> int:
+        """Index of the selected row in the claudes view."""
+        pids = [c["pid"] for c in self.claudes]
+        return pids.index(self.claude_sel) if self.claude_sel in pids else 0
+
+    def claudes_key(self, ch: int) -> None:
+        """Keys in the claudes view: pick a chat, mute it. Anything else closes it."""
+        i = self.selected_claude()
+        if ch == curses.KEY_MOUSE:
+            try:
+                _, _, my, _, bstate = curses.getmouse()
+            except curses.error:
+                return
+            if not bstate & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
+                return                              # a release or the wheel
+            pid = self.claude_hits.get(my)
+            if pid is None:
+                self.show_claudes = False
+                return
+            self.claude_sel = pid
+            for c in self.claudes:
+                if c["pid"] == pid:
+                    self.s.toggle_mute(c)
+        elif ch in (ord("n"), ord("N")):
+            self.s.toggle_claude_push()
+        elif self.claudes and ch in (curses.KEY_UP, ord("k"), curses.KEY_DOWN, ord("j")):
+            step = -1 if ch in (curses.KEY_UP, ord("k")) else 1
+            self.claude_sel = self.claudes[(i + step) % len(self.claudes)]["pid"]
+        elif self.claudes and ch in (10, 13, 32, curses.KEY_ENTER):
+            self.claude_sel = self.claudes[i]["pid"]
+            self.s.toggle_mute(self.claudes[i])
+        else:
+            self.show_claudes = False
 
     def prompt_key(self, ch: int) -> None:
         p = self.prompt
@@ -3024,7 +3158,7 @@ class App:
 
     def draw_claude_table(self, y: int, w: int, max_rows: int, compact_view: bool) -> int:
         """Title, header and one row per Claude Code session. Returns lines used."""
-        tw = min(w - 4, 84)
+        tw = min(w - 4, 110)
         x = (w - tw) // 2
         n = len(self.claudes)
         title = [("CLAUDE CODE", self.c["pink"]),
@@ -3032,24 +3166,42 @@ class App:
         right = self.integration_segments()
         self.put_segments(y, x, title)
         self.put_segments(y, x + tw - sum(len(t) for t, _ in right), right)
-        cols = (9, 19, 11)
-        folder_w = max(8, tw - sum(cols))
+        cols = (9, 18, 9, 7)
+        rest = tw - sum(cols)
+        chat_w = rest // 2 if rest >= 28 else 0         # too narrow: only the folder
+        folder_w = max(8, rest - chat_w)
         self.put(y + 1, x, "PID".ljust(cols[0]) + "STATE".ljust(cols[1]) + "FOR".ljust(cols[2])
-                 + "FOLDER", self.c["dim"])
+                 + "PHONE".ljust(cols[3]) + ("CHAT".ljust(chat_w) if chat_w else "") + "FOLDER",
+                 self.c["dim"])
         rows = self.claudes
-        shown = rows if len(rows) <= max_rows else rows[:max_rows - 1]
+        sel = -1 if compact_view else self.selected_claude()
+        fit = len(rows) if len(rows) <= max_rows else max(1, max_rows - 1)
+        first = max(0, sel - fit + 1)                   # scroll to the selected row
+        shown = rows[first:first + fit]
         state_attr = {"working": self.c["good"], "waiting": self.c["warn"],
                       "suspended": self.c["dim"], "unknown": self.c["dim"]}
+        pushing = bool(self.cfg.push and self.cfg.claude_push)
+        self.claude_hits = {}
         for i, c in enumerate(shown):
             ry = y + 2 + i
+            self.claude_hits[ry] = c["pid"]
             since = human(time.time() - c["since"]) if c["since"] else "—"
             folder = tilde(c["cwd"]) or "?"
             if len(folder) > folder_w:
                 folder = "…" + folder[-(folder_w - 1):]
+            chat = c["name"] or "—"
+            if len(chat) > chat_w - 2:
+                chat = chat[:max(0, chat_w - 3)] + "…"
+            phone = "muted" if c["muted"] else "on" if pushing else "off"
+            phone_attr = self.c["good"] if phone == "on" else self.c["dim"]
+            if first + i == sel:
+                self.put(ry, x - 2, "▸", self.c["accent"])
             self.put_segments(ry, x, [(str(c["pid"]).ljust(cols[0]), self.c["text"]),
                                       (claude_state_text(c).ljust(cols[1]),
                                        state_attr[c["state"]]),
                                       (since.ljust(cols[2]), self.c["dim"]),
+                                      (phone.ljust(cols[3]), phone_attr),
+                                      (chat.ljust(chat_w) if chat_w else "", self.c["text"]),
                                       (folder, self.c["text"])])
         if not rows:
             self.put(y + 2, x, "no Claude Code running", self.c["dim"])
@@ -3080,7 +3232,12 @@ class App:
         for text, attr in notes:
             self.center(y, text, attr)
             y += 1
-        self.center(y + 1, "press any key to go back", self.c["dim"])
+        hint = ("↑↓ pick · enter mute / unmute this chat · n phone messages for all · "
+                "any other key goes back") if self.claudes else "press any key to go back"
+        if len(hint) > w - 2:
+            hint = "↑↓ pick · enter mute · n all · other keys: back"
+        self.center(y + 1, hint, self.c["dim"])
+        self.draw_message(h - 1)
 
     def draw_log_view(self, h: int, w: int) -> None:
         tw = min(w - 4, 100)

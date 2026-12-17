@@ -701,6 +701,78 @@ class TestClaude(Isolated):
                 self.look(s)
                 self.assertEqual(sent, [], kw)
 
+    def chat_file(self, pid, **data):
+        d = os.path.join(self.tmp, "claude", "sessions")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, f"{pid}.json"), "w", encoding="utf-8") as f:
+            json.dump({"pid": pid, **data}, f)
+
+    def test_chat_name_in_messages(self):
+        me, parent = os.getpid(), os.getppid()
+        home = os.path.expanduser("~")
+        self.chat_file(me, sessionId="s1", name="Fix\n the  nav")
+        vibe.record_hook_event("Stop", {"cwd": f"{home}/site", "session_id": "s1"}, me)
+        vibe.record_hook_event("Stop", {"cwd": f"{home}/api"}, parent)
+        w = vibe.ClaudeWatcher(120, 600)
+        with self.fake_claudes([me]):
+            [c] = vibe.claude_sessions()
+            self.assertEqual((c["chat"], c["name"]), ("s1", "Fix the nav"))
+            self.assertEqual(vibe.claude_push_text(c),
+                             "Claude “Fix the nav” in ~/site is done — waiting for you")
+            w.count()
+            self.assertEqual(w.done, "Claude “Fix the nav” in ~/site is waiting for you")
+        with self.fake_claudes([me, parent]):
+            w.count()
+            self.assertIn("site: Fix the nav", w.gone)
+        # unreadable, or left behind by another process with the same PID
+        for bad in ([], {"name": 5, "sessionId": None}):
+            with open(os.path.join(self.tmp, "claude", "sessions", f"{me}.json"), "w") as f:
+                json.dump(bad, f)
+            self.assertEqual(vibe.claude_chat(me), ("", ""))
+        self.chat_file(me, sessionId="s1", name="old", procStart="1")
+        with mock.patch.object(vibe, "proc_ident", lambda pid: "2"):
+            self.assertEqual(vibe.claude_chat(me), ("", ""))
+
+    def test_mute_one_chat(self):
+        me, parent = os.getpid(), os.getppid()
+        self.chat_file(me, sessionId="s1", name="one")
+        self.chat_file(parent, sessionId="s2", name="two")
+        s, sent = self.push_session()
+        with self.fake_claudes([me, parent]):
+            self.look(s)
+            mine = next(c for c in vibe.claude_sessions() if c["pid"] == me)
+            s.toggle_mute(mine)
+            self.assertTrue(mine["muted"])
+            vibe.record_hook_event("Stop", {"cwd": "/a"}, me, at=10)
+            vibe.record_hook_event("Stop", {"cwd": "/b"}, parent, at=10)
+            self.look(s)
+            self.assertEqual(sent, ["Claude “two” in /b is done — waiting for you"])
+            s.toggle_mute(mine)                     # the old stop isn't sent late
+            self.look(s)
+            self.assertEqual((len(sent), vibe.read_muted()), (1, []))
+            vibe.record_hook_event("Stop", {"cwd": "/a"}, me, at=20)
+            self.look(s)
+            self.assertEqual(len(sent), 2)
+            s.toggle_mute(mine)
+            self.chat_file(me, sessionId="s3")      # /clear: a new chat isn't muted
+            self.assertFalse(any(c["muted"] for c in vibe.claude_sessions()))
+            self.chat_file(parent, sessionId="s1")  # resumed elsewhere: still muted
+            self.assertEqual([c["pid"] for c in vibe.claude_sessions() if c["muted"]], [parent])
+
+    def test_mute_and_the_master_button(self):
+        s, sent = self.push_session(claude_push=False)
+        with self.fake_claudes([os.getpid()]):
+            [c] = vibe.claude_sessions()
+            s.toggle_mute(c)
+            self.assertFalse(s.cfg.claude_push)     # separate settings
+            s.toggle_claude_push()
+            [c] = vibe.claude_sessions()
+            self.assertTrue(c["muted"])
+            s.cfg.push = ""
+            s.toggle_mute(c)
+            self.assertTrue(c["muted"])
+            self.assertIn("push =", self.log[-1])
+
     def test_phone_button(self):
         s, sent = self.push_session()
         s.toggle_claude_push()

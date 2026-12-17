@@ -75,9 +75,9 @@ vibe log             past sessions: when, how long, how each one ended
 | e                | at end: nothing, sleep or lock            |
 | w                | save the current settings as defaults     |
 | r                | reset (stop, back to ∞)                   |
-| a                | all running Claude Code sessions          |
+| a                | all running Claudes; mute a chat there    |
 | g                | history of past sessions                  |
-| n                | phone message per Claude: on / off        |
+| n                | phone messages from all Claudes: on / off |
 | H / L            | install the Claude hooks / status line    |
 | ?                | all keys                                  |
 | q / esc          | quit (asks twice while running)           |
@@ -139,8 +139,10 @@ A Claude you suspend with Ctrl-Z shows as "⏸ suspended" and counts for
 nothing: it can't work or answer, so it neither keeps the machine awake nor
 counts as waiting. `fg` brings it back to whatever it was doing.
 
-Messages and alerts say which Claude: "Claude in ~/coding/site needs your
-permission", "All 2 Claude sessions (site, api) are waiting for you".
+Messages and alerts say which Claude, by chat name and folder: "Claude “Fix the
+nav” in ~/coding/site needs your permission", "All 2 Claude sessions (site: Fix
+the nav, api: Auth) are waiting for you". The name is the one Claude Code shows
+(`/rename` changes it); a chat without one yet is just "Claude in ~/coding/site".
 
 **Status line.** `vibe statusline install` sets Claude Code's status line to
 `vibe statusline`, which prints `☕ awake · 1h 12m left` / `◆ claude` / `∞`
@@ -159,10 +161,16 @@ your own ntfy server). Any URL that accepts a plain-text POST works.
 `vibe test-push` checks the setup.
 
 With the Claude hooks installed, your phone also gets a message for each Claude
-the moment it finishes ("Claude in ~/coding/site is done — waiting for you") or
-stops at a permission prompt or question ("… needs your permission"). This works
-in any mode, as long as vibe is open. At the computer anyway? Turn it off with
-the **phone** button (`n`), and SAVE to keep it off (`claude_push = no`).
+the moment it finishes ("Claude “Fix the nav” in ~/coding/site is done — waiting
+for you") or stops at a permission prompt or question ("… needs your
+permission"). This works in any mode, as long as vibe is open. The messages
+contain the chat's name and folder, one more reason for a secret topic name.
+
+At the computer anyway? Turn them all off with the **phone** button (`n`), and
+SAVE to keep them off (`claude_push = no`). To silence just one chat, press `a`,
+pick it with ↑↓ and press enter (or click it). It stays muted until you unmute
+it, also after you resume it or restart vibe; `/clear` starts a new, unmuted chat.
+The messages about vibe itself (session ended, battery, lock lost) still come.
 
 ## History
 
